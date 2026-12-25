@@ -7,7 +7,7 @@ Only Bash failure shape is proved; other tools handled defensively.
 from typing import Any
 
 from hook_utils import run_fail_open, run_obs_hook, hash16, scrub_secrets
-from obs_utils import append_event
+from obs_utils import append_event, memory_notes
 
 _HOOK_NAME = "obs-posttool-failure"
 _EVENT_NAME = "PostToolUseFailure"
@@ -33,6 +33,7 @@ def _handle(input_data: dict, session_id: str, package_root: str) -> None:
         if command:
             event_data["command_preview"] = (scrub_secrets(command) or "")[:500]  # scrub first: a cut could hide a match
             event_data["command_hash"] = hash16(command)
+            event_data.update(memory_notes(input_data, command, error))
 
     append_event(
         package_root,

@@ -5,6 +5,8 @@ Scope: Bash tool only. Exits 0 immediately for any other tool_name.
 
 Privacy: Previews are bounded and pass through the secret registry first; if that check
 cannot run, the preview is dropped. No full stdout/stderr capture.
+Memory notes: file names of the project's memory notes that the command names or its output
+lists (obs_utils.memory_notes); never text of a note.
 
 Per-call steps (preamble handled by run_obs_hook):
   1. Exit early if tool_name != "Bash"
@@ -24,6 +26,7 @@ from obs_utils import (
     update_health,
     record_error,
     _atomic_jsonl_append,
+    memory_notes,
 )
 
 _HOOK_NAME = "obs-posttool-bash"
@@ -103,6 +106,7 @@ def _handle(input_data: dict, session_id: str, package_root: str) -> None:
         "isImage": is_image,
         "noOutputExpected": no_output_expected,
         "truncated": truncated,
+        **memory_notes(input_data, command, stdout),
     }
 
     custom_dir = os.path.join(package_root, "custom")
