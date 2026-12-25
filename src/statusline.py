@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/homebrew/bin/python3.12
 """Claude Code status-line command — qLine.
 
 Reads Claude status JSON from stdin, emits exactly one styled stdout
@@ -19,16 +19,25 @@ Contract:
 """
 from __future__ import annotations
 
+__version__ = "3.0.0"
+
+import fcntl
 import hashlib
 import json
 import os
 import re
 import select
-import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -36,10 +45,59 @@ except ModuleNotFoundError:
         import tomli as tomllib  # type: ignore[no-redef]  # pip install tomli (Python <3.11)
     except ModuleNotFoundError:
         tomllib = None  # type: ignore[assignment]  # TOML config disabled; defaults used
-from datetime import datetime, timezone
-from typing import Any
 
-from context_overhead import inject_context_overhead
+from context_overhead import (
+    inject_context_overhead,
+    read_diagnostic_summary,
+    write_diagnostic,
+)
+
+_OBS_UNAVAILABLE_REASON = ""
+
+
+def _check_versions() -> None:
+    """Warn when statusline/context_overhead are older than obs_utils."""
+    try:
+        import obs_utils as _obs_mod
+        import context_overhead as _co_mod
+        if not hasattr(_obs_mod, "__version__"):
+            import warnings
+            warnings.warn(
+                f"qLine: stale obs_utils.py at {_obs_mod.__file__} — "
+                f"expected version 2.1.0+. Run: cp hooks/obs_utils.py ~/.claude/obs_utils.py",
+                stacklevel=2,
+            )
+            return
+
+        def _t(v: Any) -> tuple[int, int]:
+            parts = str(v).split(".")[:2]
+            vals: list[int] = []
+            for p in parts:
+                try:
+                    vals.append(int(p))
+                except (TypeError, ValueError):
+                    vals.append(0)
+            while len(vals) < 2:
+                vals.append(0)
+            return vals[0], vals[1]
+
+        obs_v = getattr(_obs_mod, "__version__", "0.0.0")
+        sl_v = __version__
+        co_v = getattr(_co_mod, "__version__", "0.0.0")
+        if _t(sl_v) < _t(obs_v) or _t(co_v) < _t(obs_v):
+            import warnings
+            warnings.warn(
+                f"qLine: stale statusline ({sl_v}) or context_overhead ({co_v}) "
+                f"vs obs_utils ({obs_v}). Run ./update.sh.",
+                stacklevel=2,
+            )
+    except Exception as _exc:
+        import warnings
+        warnings.warn(
+            f"qLine: version check failed: {type(_exc).__name__}",
+            stacklevel=2,
+        )
+
 
 # --- Observability integration (guarded import) ---
 try:
@@ -52,19 +110,14 @@ try:
         if os.path.isdir(_obs_path) and _obs_path not in sys.path:
             sys.path.insert(0, _obs_path)
     from obs_utils import resolve_package_root_env, update_health, _atomic_jsonl_append, load_manifest
-    # Detect stale copies: obs_utils.__version__ was added in 2.1.0.
-    # If it's missing, the import resolved to a pre-2.1.0 copy.
-    import obs_utils as _obs_mod
-    if not hasattr(_obs_mod, "__version__"):
-        import warnings
-        warnings.warn(
-            f"qLine: stale obs_utils.py at {_obs_mod.__file__} — "
-            f"expected version 2.1.0+. Run: cp hooks/obs_utils.py ~/.claude/obs_utils.py",
-            stacklevel=1,
-        )
+    _check_versions()
     _OBS_AVAILABLE = True
-except Exception:
+except ModuleNotFoundError as _obs_exc:
     _OBS_AVAILABLE = False
+    _OBS_UNAVAILABLE_REASON = "obs_import_missing"
+except Exception as _obs_exc:
+    _OBS_AVAILABLE = False
+    _OBS_UNAVAILABLE_REASON = "obs_import_incompatible"
 
 # --- Constants ---
 
@@ -75,6 +128,18 @@ NO_COLOR = bool(os.environ.get("NO_COLOR"))
 PROC_DIR = os.environ.get("QLINE_PROC_DIR", "/proc")
 CACHE_PATH = os.environ.get("QLINE_CACHE_PATH", "/tmp/qline-cache.json")
 CACHE_MAX_AGE_S = 60.0
+CACHE_STALE_MAX_AGE_S = 300.0
+RENDER_LATENCY_SAMPLE_INTERVAL_S = 5.0
+ALERT_STATE_DIR = os.environ.get(
+    "QLINE_ALERT_DIR",
+    os.path.join(tempfile.gettempdir(), f"qline-alerts-{os.getuid()}"),
+)
+ALERT_STATE_MAX_BYTES = 4096
+ALERT_STATE_MAX_AGE_S = 7 * 24 * 60 * 60
+ALERT_STATE_CLEANUP_LIMIT = 16
+ALERT_STATE_SCAN_LIMIT = 128
+_ALERT_STATE_NAME_RE = re.compile(r"^alert-[0-9a-f]{64}\.json$")
+_RUNTIME_DIAGNOSTICS: dict[str, str] = {}
 _alert_state: dict[str, Any] = {}  # in-process cache (reset per invocation)
 # NOTE: Since the script runs once and exits per CC call, _alert_state
 # must be loaded from / saved to the disk cache for persistence.
@@ -85,21 +150,254 @@ _FAULT_LEDGER_PATH = os.path.join(
 )
 _FAULT_SCAN_BYTES = 32768  # fast reverse scan: read last 32KB
 
+
+def _record_runtime_diagnostic(code: str, detail: str) -> None:
+    """Keep one bounded reason per code for the current statusline process."""
+    if len(_RUNTIME_DIAGNOSTICS) >= 16 and code not in _RUNTIME_DIAGNOSTICS:
+        return
+    _RUNTIME_DIAGNOSTICS.setdefault(str(code)[:64], str(detail)[:128])
+
+
+def _alert_state_path(session_id: str) -> Path | None:
+    """Return the non-identifying state path for one session."""
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+    return Path(ALERT_STATE_DIR) / f"alert-{digest}.json"
+
+
+def _private_alert_dir(*, create: bool) -> Path | None:
+    """Return the alert directory only when it is private and owned by this user."""
+    root = Path(ALERT_STATE_DIR)
+    if create:
+        try:
+            os.mkdir(root, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+    try:
+        info = os.lstat(root)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        return None
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        return None
+    return root
+
+
+def _safe_alert_file(path: Path) -> os.stat_result | None:
+    """Validate a persisted alert file without following links."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        return None
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        return None
+    if info.st_size > ALERT_STATE_MAX_BYTES:
+        return None
+    return info
+
+
+def _load_alert_state(session_id: str) -> dict[str, Any]:
+    """Read one private alert record without following a symlink."""
+    if _private_alert_dir(create=False) is None:
+        return {}
+    path = _alert_state_path(session_id)
+    if path is None:
+        return {}
+    before = _safe_alert_file(path)
+    if before is None:
+        return {}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            opened = os.fstat(fd)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_uid != os.getuid()
+                or stat.S_IMODE(opened.st_mode) != 0o600
+                or opened.st_size > ALERT_STATE_MAX_BYTES
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)
+            ):
+                return {}
+            blob = os.read(fd, ALERT_STATE_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+    except OSError:
+        return {}
+    if len(blob) > ALERT_STATE_MAX_BYTES:
+        return {}
+    try:
+        data = json.loads(blob.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _cleanup_alert_state(*, now: float | None = None) -> int:
+    """Delete a bounded number of old, private alert records."""
+    root = _private_alert_dir(create=False)
+    if root is None:
+        return 0
+    cutoff = (time.time() if now is None else now) - ALERT_STATE_MAX_AGE_S
+    deleted = 0
+    scanned = 0
+    try:
+        entries = os.scandir(root)
+    except OSError:
+        return 0
+    with entries:
+        for entry in entries:
+            if scanned >= ALERT_STATE_SCAN_LIMIT or deleted >= ALERT_STATE_CLEANUP_LIMIT:
+                break
+            if not _ALERT_STATE_NAME_RE.fullmatch(entry.name):
+                continue
+            scanned += 1
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_mtime >= cutoff
+            ):
+                continue
+            try:
+                os.unlink(entry.path)
+            except OSError:
+                continue
+            deleted += 1
+    return deleted
+
+
+def _write_alert_state(session_id: str, data: dict[str, Any]) -> bool:
+    """Atomically write one private alert record and prune bounded stale state."""
+    root = _private_alert_dir(create=True)
+    path = _alert_state_path(session_id)
+    if root is None or path is None or not isinstance(data, dict):
+        return False
+    try:
+        blob = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    if len(blob) > ALERT_STATE_MAX_BYTES:
+        return False
+    try:
+        existing = os.lstat(path)
+    except FileNotFoundError:
+        existing = None
+    except OSError:
+        return False
+    if existing is not None and (
+        not stat.S_ISREG(existing.st_mode)
+        or existing.st_uid != os.getuid()
+        or stat.S_IMODE(existing.st_mode) != 0o600
+    ):
+        return False
+
+    fd = -1
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".alert-", suffix=".tmp", dir=root)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(blob)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = ""
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    _cleanup_alert_state()
+    return True
+
+
+def _clear_alert_state(session_id: str) -> bool:
+    """Remove one session's safe regular state file; never follow a link."""
+    if _private_alert_dir(create=False) is None:
+        return True
+    path = _alert_state_path(session_id)
+    if path is None:
+        return True
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        return False
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+def _get_controlling_tty_width() -> int | None:
+    """Return the controlling terminal width, even when stdin/stdout are pipes."""
+    fd: int | None = None
+    try:
+        fd = os.open("/dev/tty", os.O_RDONLY)
+        packed = fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+        _rows, cols, _xpixels, _ypixels = struct.unpack("HHHH", packed)
+        if cols > 0:
+            return int(cols)
+    except Exception:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+    return None
+
+
 def _get_term_width(theme: dict | None = None) -> int:
     """Get effective terminal width for module wrapping.
 
-    CC runs the statusline as a piped subprocess with no TTY — shutil.get_terminal_size
-    always returns the fallback. Window resizes are invisible to us. The only way to
-    control width is via layout.max_width in ~/.config/qline.toml.
+    CC runs the statusline as a piped subprocess, so stdout/stdin size checks
+    see only pipes. A controlling terminal can still exist, and /dev/tty tracks
+    live window resizes when available.
 
-    Priority: layout.max_width config > COLUMNS env var > 200 fallback.
+    Priority: layout.max_width config > /dev/tty > COLUMNS env var > 200 fallback.
     """
     if theme:
         cfg_max = theme.get("layout", {}).get("max_width", 0)
         if cfg_max > 0:
             return cfg_max
+    tty_width = _get_controlling_tty_width()
+    if tty_width:
+        return tty_width
     # COLUMNS env var: some terminals/shells export this on resize.
-    # CC doesn't, but other callers might.
+    # CC may not, but other callers might.
     cols = os.environ.get("COLUMNS")
     if cols and cols.isdigit() and int(cols) > 0:
         return int(cols)
@@ -205,7 +503,7 @@ DEFAULT_THEME: dict[str, Any] = {
                   "turns", "obs_reads", "obs_rereads", "obs_writes",
                   "obs_bash", "obs_failures", "obs_tasks",
                   "obs_subagents", "obs_health", "obs_compactions",
-                  "obs_hook_faults", "daily_cost", "weekly_cost"],
+                  "obs_hook_faults", "degraded", "daily_cost", "weekly_cost"],
         "line3": ["dir", "git", "cpu", "memory", "disk",
                   "lines_changed", "session_count",
                   "api_efficiency", "cost_per_ktok",
@@ -363,6 +661,13 @@ DEFAULT_THEME: dict[str, Any] = {
         "bg": "#2e3440",
         "degraded_color": "#f0d399",
         "failed_color": "#d06070",
+    },
+    "degraded": {
+        "label": "diag",
+        "enabled": True,
+        "glyph": "\u26a0",
+        "color": "#f0d399",
+        "bg": "#3b4252",
     },
     "obs_hook_faults": {
         "label": "faults",
@@ -599,6 +904,10 @@ def normalize(payload: dict[str, Any]) -> dict[str, Any]:
     """Create a normalized internal state from the raw payload."""
     state: dict[str, Any] = {}
 
+    session_id = payload.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        state["_session_id"] = session_id
+
     # Model name
     model = payload.get("model")
     if isinstance(model, dict):
@@ -740,6 +1049,45 @@ def normalize(payload: dict[str, Any]) -> dict[str, Any]:
     worktree = payload.get("worktree")
     if isinstance(worktree, bool):
         state["is_worktree"] = worktree
+
+    # Optional: documented payload extras
+    rate_limits = payload.get("rate_limits")
+    if isinstance(rate_limits, dict):
+        five_hour = rate_limits.get("five_hour")
+        if isinstance(five_hour, dict):
+            pct = five_hour.get("used_percentage")
+            resets = five_hour.get("resets_at")
+            if isinstance(pct, (int, float)):
+                state["rl_5h_pct"] = float(pct)
+            if isinstance(resets, (int, float)):
+                state["rl_5h_resets_at"] = int(resets)
+        seven_day = rate_limits.get("seven_day")
+        if isinstance(seven_day, dict):
+            pct = seven_day.get("used_percentage")
+            resets = seven_day.get("resets_at")
+            if isinstance(pct, (int, float)):
+                state["rl_7d_pct"] = float(pct)
+            if isinstance(resets, (int, float)):
+                state["rl_7d_resets_at"] = int(resets)
+
+    exceeds_200k = payload.get("exceeds_200k_tokens")
+    if isinstance(exceeds_200k, bool):
+        state["exceeds_200k"] = exceeds_200k
+
+    if isinstance(workspace, dict):
+        project_dir = workspace.get("project_dir")
+        if isinstance(project_dir, str) and project_dir:
+            state["project_dir"] = project_dir
+
+    agent = payload.get("agent")
+    if isinstance(agent, dict):
+        agent_name = agent.get("name")
+        if isinstance(agent_name, str) and agent_name:
+            state["agent_name"] = agent_name
+
+    session_name = payload.get("session_name")
+    if isinstance(session_name, str) and session_name:
+        state["session_name"] = session_name
 
     # Optional: current_usage (per-turn cache tokens from context_window)
     current_usage = None
@@ -1020,9 +1368,6 @@ def render_context_bar(state: dict[str, Any], theme: dict[str, Any]) -> str | No
     # ── Render as separate pills ──
 
     bg_hex = cfg.get("bg")
-    oh_color = "#81a1c1"   # nord9 blue — system overhead
-    rate_color = "#8fbcbb"  # nord7 teal — cache hit rate
-
     # Cache writes color by threshold
     last_cc = state.get("last_cache_create")
     cw_color = "#8fbcbb"  # default teal
@@ -1074,36 +1419,22 @@ def render_context_bar(state: dict[str, Any], theme: dict[str, Any]) -> str | No
     elif state.get("cache_degraded") is True:
         alert_key = "degraded"
 
-    # Track onset via disk file (script runs once per CC call, no in-memory state)
-    _ALERT_FILE = "/tmp/qline-alert.json"
+    # Track onset across one session without sharing or exposing its identifier.
     alert_glyph_str = None
     alert_crit = False
-    _sid = state.get("_session_id", "")
-
-    def _load_alert():
-        try:
-            with open(_ALERT_FILE) as f:
-                return json.load(f)
-        except Exception:
-            return {}
-
-    def _save_alert(d):
-        try:
-            with open(_ALERT_FILE, "w") as f:
-                json.dump(d, f)
-        except Exception:
-            pass
+    raw_sid = state.get("_session_id", "")
+    _sid = raw_sid if isinstance(raw_sid, str) else ""
 
     if alert_key:
         now = time.time()
-        persisted = _load_alert()
+        persisted = _load_alert_state(_sid)
         # Treat stale session alert as new: different session_id means a new CC
         # process has started; the old onset time is irrelevant.
         if _sid and persisted.get("session_id", "") != _sid:
             persisted = {}
         if alert_key != persisted.get("key"):
             persisted = {"key": alert_key, "onset": now, "session_id": _sid}
-            _save_alert(persisted)
+            _write_alert_state(_sid, persisted)
         elapsed = now - persisted.get("onset", now)
         gdef = _ALERT_DEFS.get(alert_key, _ALERT_DEFS["degraded"])
         alert_glyph_str, alert_crit = gdef[0], gdef[1]
@@ -1117,7 +1448,7 @@ def render_context_bar(state: dict[str, Any], theme: dict[str, Any]) -> str | No
                 msg = gdef[2]
             state["_alert_banner"] = f"{alert_glyph_str} {msg}"
     else:
-        _save_alert({})
+        _clear_alert_state(_sid)
 
     if not NO_COLOR:
         pills = []
@@ -1540,7 +1871,7 @@ def collect_agents(state: dict[str, Any]) -> None:
     count = 0
     codex_out = _run_cmd(["pgrep", "-x", "codex"], timeout=0.05)
     if codex_out:
-        codex_lines = [l for l in codex_out.splitlines() if l.strip()]
+        codex_lines = [line for line in codex_out.splitlines() if line.strip()]
         count += len(codex_lines)
     if count > 0:
         state["agent_count"] = count
@@ -1551,13 +1882,13 @@ def collect_tmux(state: dict[str, Any]) -> None:
     sessions_out = _run_cmd(["tmux", "list-sessions"], timeout=0.025)
     if sessions_out is None:
         return
-    session_lines = [l for l in sessions_out.splitlines() if l.strip()]
+    session_lines = [line for line in sessions_out.splitlines() if line.strip()]
     if not session_lines:
         return
     state["tmux_sessions"] = len(session_lines)
     panes_out = _run_cmd(["tmux", "list-panes", "-a"], timeout=0.025)
     if panes_out is not None:
-        pane_lines = [l for l in panes_out.splitlines() if l.strip()]
+        pane_lines = [line for line in panes_out.splitlines() if line.strip()]
         state["tmux_panes"] = len(pane_lines)
     else:
         state["tmux_panes"] = 0
@@ -1566,22 +1897,58 @@ def collect_tmux(state: dict[str, Any]) -> None:
 # --- Cache Layer ---
 
 
-def load_cache() -> dict[str, Any]:
-    """Load cache file, return empty dict on any failure."""
+_LATENCY_CACHE_KEYS = (
+    "_render_latency_ms",
+    "_render_latency_history",
+    "_render_latency_p95",
+    "_render_latency_read_error",
+    "_render_latency_write_error",
+    "_render_latency_last_sample_ts",
+)
+
+
+def _cache_lock_path() -> str:
+    return CACHE_PATH + ".lock"
+
+
+def _ensure_lock_dir(lock_path: str) -> None:
+    lock_dir = os.path.dirname(lock_path)
+    if lock_dir:
+        os.makedirs(lock_dir, exist_ok=True)
+
+
+def _load_cache_unlocked() -> dict[str, Any]:
+    """Load cache file, retaining a closed reason code on failure."""
     try:
         with open(CACHE_PATH) as f:
             data = json.load(f)
         if not isinstance(data, dict):
+            _record_runtime_diagnostic("cache_read_invalid", "root_not_object")
             return {}
         if data.get("version") != CACHE_VERSION:
+            _record_runtime_diagnostic("cache_schema_unknown", str(data.get("version")))
             return {}
-        return data.get("modules", {})
-    except Exception:
+        modules = data.get("modules", {})
+        if not isinstance(modules, dict):
+            _record_runtime_diagnostic("cache_read_invalid", "modules_not_object")
+            return {}
+        return modules
+    except FileNotFoundError:
+        return {}
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        _record_runtime_diagnostic("cache_read_invalid", type(exc).__name__)
+        return {}
+    except OSError as exc:
+        _record_runtime_diagnostic("cache_read_failed", type(exc).__name__)
         return {}
 
 
-def save_cache(cache: dict[str, Any]) -> None:
-    """Atomically save cache to disk. Silent on failure."""
+def load_cache() -> dict[str, Any]:
+    """Load cache file, return empty dict on any failure."""
+    return _load_cache_unlocked()
+
+
+def _save_cache_unlocked(cache: dict[str, Any]) -> None:
     try:
         data = {"version": CACHE_VERSION, "modules": cache}
         fd = tempfile.NamedTemporaryFile(
@@ -1593,12 +1960,149 @@ def save_cache(cache: dict[str, Any]) -> None:
             os.fsync(fd.fileno())
             fd.close()
             os.rename(fd.name, CACHE_PATH)
-        except Exception:
+        except Exception as exc:
+            _record_runtime_diagnostic("cache_write_failed", type(exc).__name__)
             fd.close()
             try:
                 os.unlink(fd.name)
             except OSError:
                 pass
+    except Exception as exc:
+        _record_runtime_diagnostic("cache_write_failed", type(exc).__name__)
+
+
+def _preserve_current_latency_fields(cache: dict[str, Any], current: dict[str, Any]) -> None:
+    for key in _LATENCY_CACHE_KEYS:
+        if key in current:
+            cache[key] = current[key]
+
+
+def save_cache(cache: dict[str, Any]) -> None:
+    """Atomically save cache to disk. Silent on failure."""
+    try:
+        lock_path = _cache_lock_path()
+        _ensure_lock_dir(lock_path)
+        with open(lock_path, "a") as lock_fd:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                current = _load_cache_unlocked()
+                _preserve_current_latency_fields(cache, current)
+                _save_cache_unlocked(cache)
+            finally:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+    except Exception as exc:
+        _record_runtime_diagnostic("cache_write_failed", type(exc).__name__)
+
+
+def _record_render_latency(latency_ms: int) -> None:
+    """Record a bounded-rate render latency sample under an exclusive lock."""
+    lock_path = _cache_lock_path()
+    _ensure_lock_dir(lock_path)
+    with open(lock_path, "a") as lock_fd:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        try:
+            cache = _load_cache_unlocked()
+            now = time.time()
+            last_sample = cache.get("_render_latency_last_sample_ts")
+            if (
+                isinstance(last_sample, (int, float))
+                and 0 <= now - last_sample < RENDER_LATENCY_SAMPLE_INTERVAL_S
+            ):
+                return
+            cache["_render_latency_ms"] = latency_ms
+            history = cache.get("_render_latency_history", [])
+            if not isinstance(history, list):
+                history = []
+            history.append(latency_ms)
+            history = history[-50:]
+            cache["_render_latency_history"] = history
+            idx = max(0, min(len(history) - 1, int(len(history) * 0.95)))
+            cache["_render_latency_p95"] = sorted(history)[idx] if history else 0
+            cache["_render_latency_last_sample_ts"] = now
+            _save_cache_unlocked(cache)
+        finally:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+
+
+def _write_statusline_diag(package_root: str | None, event: str, detail: str) -> bool:
+    """Append a canonical statusline diagnostic record."""
+    if not package_root:
+        return False
+    return write_diagnostic(package_root, "statusline", event, "warning", detail)
+
+
+def _invariant_signature(violations: list[str]) -> str:
+    keys = sorted({str(v).split(":", 1)[0] for v in violations})
+    return json.dumps(keys, sort_keys=True, separators=(",", ":"))
+
+
+def _write_invariant_signature(sig_path: str, sig: str) -> bool:
+    directory = os.path.dirname(sig_path)
+    fd = tempfile.NamedTemporaryFile(
+        mode="w", dir=directory or None, prefix=".invariants-", suffix=".tmp", delete=False,
+    )
+    try:
+        fd.write(sig)
+        fd.flush()
+        os.fsync(fd.fileno())
+        fd.close()
+        os.replace(fd.name, sig_path)
+        return True
+    except Exception:
+        fd.close()
+        try:
+            os.unlink(fd.name)
+        except OSError:
+            pass
+        return False
+
+
+def _log_invariant_record(inv_path: str, record: dict[str, Any]) -> bool:
+    """Append an invariant record once per distinct violation key set."""
+    try:
+        directory = os.path.dirname(inv_path)
+        os.makedirs(directory, exist_ok=True)
+        violations = record.get("violations")
+        if not isinstance(violations, list):
+            violations = []
+        sig = _invariant_signature([str(v) for v in violations])
+        sig_path = inv_path + ".last"
+        lock_path = inv_path + ".lock"
+        with open(lock_path, "a") as lock_fd:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    with open(sig_path) as f:
+                        if f.read() == sig:
+                            return False
+                except FileNotFoundError:
+                    pass
+
+                if not _atomic_jsonl_append(inv_path, record):
+                    return False
+                return _write_invariant_signature(sig_path, sig)
+            finally:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        return False
+
+
+def _reset_invariant_debounce(inv_path: str) -> None:
+    """Clear invariant debounce state after a clean render."""
+    try:
+        directory = os.path.dirname(inv_path)
+        os.makedirs(directory, exist_ok=True)
+        sig_path = inv_path + ".last"
+        lock_path = inv_path + ".lock"
+        with open(lock_path, "a") as lock_fd:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    os.unlink(sig_path)
+                except FileNotFoundError:
+                    pass
+            finally:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
     except Exception:
         pass
 
@@ -1635,6 +2139,49 @@ def _apply_cached(state: dict, cache: dict, name: str, now: float) -> None:
         state[f"{name}_stale"] = True
 
 
+def _apply_fresh_cached(state: dict, cache: dict, name: str, now: float) -> bool:
+    """Apply a valid fresh module entry without marking it stale."""
+    entry = cache.get(name)
+    if not isinstance(entry, dict):
+        return False
+    ts = entry.get("timestamp")
+    if not isinstance(ts, (int, float)) or ts > now:
+        return False
+    if now - ts > CACHE_MAX_AGE_S:
+        return False
+    values = entry.get("value")
+    if not isinstance(values, dict):
+        return False
+    keys = _CACHE_KEYS.get(name, [])
+    selected = {key: values[key] for key in keys if key in values}
+    if not selected:
+        return False
+    state.update(selected)
+    return True
+
+
+def _apply_stale_cached(state: dict, cache: dict, name: str, now: float) -> bool:
+    """Apply bounded old evidence after a refresh failure."""
+    entry = cache.get(name)
+    if not isinstance(entry, dict):
+        return False
+    ts = entry.get("timestamp")
+    if not isinstance(ts, (int, float)) or ts > now:
+        return False
+    if now - ts > CACHE_STALE_MAX_AGE_S:
+        return False
+    values = entry.get("value")
+    if not isinstance(values, dict):
+        return False
+    keys = _CACHE_KEYS.get(name, [])
+    selected = {key: values[key] for key in keys if key in values}
+    if not selected:
+        return False
+    state.update(selected)
+    state[f"{name}_stale"] = True
+    return True
+
+
 # --- System Data Orchestrator ---
 
 
@@ -1647,11 +2194,8 @@ def collect_system_data(state: dict[str, Any], theme: dict[str, Any]) -> None:
         return
     cache = load_cache()
     now = time.time()
-    new_cache: dict[str, Any] = {}
-
-    # Preserve obs namespace across cache rebuilds
-    if "_obs" in cache:
-        new_cache["_obs"] = cache["_obs"]
+    new_cache: dict[str, Any] = dict(cache)
+    cache_changed = False
 
     collectors = [
         ("git", collect_git),
@@ -1666,15 +2210,22 @@ def collect_system_data(state: dict[str, Any], theme: dict[str, Any]) -> None:
         cfg = theme.get(name, {})
         if not cfg.get("enabled", True):
             continue
+        if _apply_fresh_cached(state, cache, name, now):
+            continue
         if name == "disk":
             collect_disk._path = cfg.get("path", "/")
         try:
             fn(state)
+            previous = new_cache.get(name)
             _cache_module(new_cache, state, name, now)
+            if new_cache.get(name) == previous:
+                _apply_stale_cached(state, cache, name, now)
+            cache_changed = cache_changed or new_cache.get(name) != previous
         except Exception:
-            _apply_cached(state, cache, name, now)
+            _apply_stale_cached(state, cache, name, now)
 
-    save_cache(new_cache)
+    if cache_changed:
+        save_cache(new_cache)
 
 
 # --- Module Renderers (system) ---
@@ -1699,7 +2250,7 @@ def _render_system_metric(state: dict[str, Any], theme: dict[str, Any],
 
     # Mini progress bar
     width = cfg.get("width", 5)
-    filled = (pct * width) // 100
+    filled = min(width, max(0, (pct * width) // 100))
     bar = "\u2588" * filled + "\u2591" * (width - filled)
 
     if state.get("_compact") and compact_label:
@@ -1741,8 +2292,8 @@ def render_git(state: dict[str, Any], theme: dict[str, Any]) -> str | None:
 
 
 def render_cpu(state: dict[str, Any], theme: dict[str, Any]) -> str | None:
-    """Render CPU usage module."""
-    return _render_system_metric(state, theme, "cpu_percent", "cpu", compact_label="C:")
+    """Render one-minute load per logical CPU; retain the legacy config/cache keys."""
+    return _render_system_metric(state, theme, "cpu_percent", "cpu")
 
 
 def render_memory(state: dict[str, Any], theme: dict[str, Any]) -> str | None:
@@ -1896,17 +2447,43 @@ def render_turns(state: dict[str, Any], theme: dict[str, Any]) -> str | None:
 def render_obs_health(state: dict[str, Any], theme: dict[str, Any]) -> str | None:
     h = state.get("obs_health")
     cfg = theme.get("obs_health", {})
+    glyph = cfg.get("glyph", "\U000f0565 ").rstrip()  # nf-md-shield_check
+    if state.get("_obs_unavailable"):
+        # Helpers are unavailable or incompatible: name that state rather than
+        # rendering nothing, which is indistinguishable from healthy silence.
+        suffix = ""
+        if os.environ.get("QLINE_DIAGNOSTICS_VERBOSE") == "1" and _OBS_UNAVAILABLE_REASON:
+            suffix = f":{_OBS_UNAVAILABLE_REASON}"
+        return _pill(f"{glyph} obs off{suffix}", cfg, theme=theme, dim=True)
     if not h or h == "unknown":
         # Show dimmed indicator only if we have a session (obs is expected)
         if state.get("_has_session_id"):
-            return _pill(f"\U000f0565 \u2015", cfg, theme=theme, dim=True)
+            return _pill(f"{glyph} \u2015", cfg, theme=theme, dim=True)
         return None
-    glyph = cfg.get("glyph", "\U000f0565 ")  # nf-md-shield_check
     if h == "healthy":
-        return _pill(glyph.rstrip(), cfg, cfg.get("color", "#86efac"), theme=theme)
+        return _pill(glyph, cfg, cfg.get("color", "#86efac"), theme=theme)
     if h == "degraded":
-        return _pill(glyph.rstrip(), cfg, cfg.get("degraded_color", "#f0d399"), True, theme)
-    return _pill(glyph.rstrip(), cfg, cfg.get("failed_color", "#d06070"), True, theme)
+        return _pill(glyph, cfg, cfg.get("degraded_color", "#f0d399"), True, theme)
+    return _pill(glyph, cfg, cfg.get("failed_color", "#d06070"), True, theme)
+
+
+def render_degraded(state: dict[str, Any], theme: dict[str, Any]) -> str | None:
+    """Render a bounded summary of fail-open runtime diagnostics."""
+    merged: dict[str, str] = dict(_RUNTIME_DIAGNOSTICS)
+    for item in state.get("_diagnostics", []):
+        if not isinstance(item, dict):
+            continue
+        code = item.get("code")
+        if isinstance(code, str) and code:
+            merged.setdefault(code[:64], str(item.get("detail", ""))[:128])
+    if not merged:
+        return None
+    cfg = theme.get("degraded", {})
+    glyph = cfg.get("glyph", "\u26a0")
+    text = f"{glyph} diag {len(merged)}"
+    if os.environ.get("QLINE_DIAGNOSTICS_VERBOSE") == "1":
+        text += ":" + ",".join(sorted(merged)[:4])
+    return _pill(text, cfg, cfg.get("color", "#f0d399"), True, theme)
 
 
 def render_lines_changed(state: dict[str, Any], theme: dict[str, Any]) -> str | None:
@@ -2143,6 +2720,7 @@ MODULE_RENDERERS: dict[str, Any] = {
     "obs_compactions": render_obs_compactions,
     "obs_prompts": render_obs_prompts,
     "obs_health": render_obs_health,
+    "degraded": render_degraded,
     "obs_hook_faults": render_obs_hook_faults,
     "turns": render_turns,
     "lines_changed": render_lines_changed,
@@ -2168,7 +2746,7 @@ DEFAULT_LINE2 = ["sys_overhead_pill", "cache_read", "cache_delta",
                  "turns", "obs_reads", "obs_rereads", "obs_writes",
                  "obs_bash", "obs_failures", "obs_tasks",
                  "obs_subagents", "obs_health", "obs_compactions",
-                 "obs_hook_faults", "daily_cost", "weekly_cost"]
+                 "obs_hook_faults", "degraded", "daily_cost", "weekly_cost"]
 DEFAULT_LINE3 = ["dir", "git", "cpu", "memory", "disk",
                  "lines_changed", "session_count",
                  "api_efficiency", "cost_per_ktok",
@@ -2224,7 +2802,6 @@ def _render_wrapped(state: dict[str, Any], theme: dict[str, Any],
     if not parts:
         return ""
 
-    layout_cfg = theme.get("layout", {})
     term_width = _get_term_width(theme)
 
     # Pack modules into rows
@@ -2318,8 +2895,9 @@ def _render_line2_piped(state: dict[str, Any], theme: dict[str, Any],
 def _check_invariants(state: dict[str, Any]) -> list[str]:
     """Check metric invariants. Returns list of violations (empty = clean).
 
-    Runs automatically when QLINE_DEBUG=1. Violations are logged to stderr
-    but never crash the statusline.
+    Runs unconditionally on every render. Violations are appended to
+    <package_root>/native/statusline/invariants.jsonl. Debug runs also mirror
+    violations to stderr. Never crashes the statusline.
     """
     violations: list[str] = []
 
@@ -2331,6 +2909,11 @@ def _check_invariants(state: dict[str, Any]) -> list[str]:
         computed = round(ctx_used * 100 / ctx_total)
         if abs(computed - raw_pct) > 1:
             violations.append(f"pct_drift: raw={raw_pct} computed={computed}")
+
+    # Latency budget: refresh=1 risks CC's 300ms in-flight cancellation.
+    p95 = state.get("_render_latency_p95")
+    if isinstance(p95, (int, float)) and p95 > 200:
+        violations.append(f"latency_budget: p95={p95}ms exceeds 200ms (CC 300ms debounce)")
 
     # free + used == total (within rounding)
     free = max(0, ctx_total - ctx_used)
@@ -2379,13 +2962,37 @@ def render(state: dict[str, Any], theme: dict[str, Any] | None = None) -> str:
     if theme is None:
         theme = DEFAULT_THEME
 
-    # Invariant checking (QLINE_DEBUG=1 enables)
-    if os.environ.get("QLINE_DEBUG") == "1":
-        violations = _check_invariants(state)
-        if violations:
+    violations = _check_invariants(state)
+    if violations:
+        if os.environ.get("QLINE_DEBUG") == "1":
             import sys as _sys
             for v in violations:
                 _sys.stderr.write(f"qline-invariant: {v}\n")
+        try:
+            if _OBS_AVAILABLE:
+                sid = state.get("_session_id")
+                if isinstance(sid, str) and sid:
+                    package_root = resolve_package_root_env(sid)
+                    if package_root:
+                        inv_path = os.path.join(package_root, "native", "statusline", "invariants.jsonl")
+                        _log_invariant_record(inv_path, {
+                            "ts": datetime.now(timezone.utc).isoformat(),
+                            "session_id": sid,
+                            "violations": violations,
+                        })
+        except Exception as _exc:
+            state["_invariant_log_error"] = type(_exc).__name__
+    else:
+        try:
+            if _OBS_AVAILABLE:
+                sid = state.get("_session_id")
+                if isinstance(sid, str) and sid:
+                    package_root = resolve_package_root_env(sid)
+                    if package_root:
+                        inv_path = os.path.join(package_root, "native", "statusline", "invariants.jsonl")
+                        _reset_invariant_debounce(inv_path)
+        except Exception as _exc:
+            state["_invariant_log_error"] = type(_exc).__name__
 
     layout = theme.get("layout", {})
     force_single = layout.get("force_single_line", False)
@@ -2506,36 +3113,102 @@ def _compute_context_pct(state: dict) -> float | None:
 
 
 def _count_obs_events(package_root: str) -> dict[str, int]:
-    """Fast line-scan of hook_events.jsonl for event type counts."""
+    """Parse hook event JSONL and count only top-level string event fields."""
     ledger = os.path.join(package_root, "metadata", "hook_events.jsonl")
     counts: dict[str, int] = {}
     try:
-        with open(ledger) as f:
-            for line in f:
-                idx = line.find('"event": "')
-                if idx >= 0:
-                    start = idx + 10
-                    end = line.find('"', start)
-                    if end > start:
-                        event = line[start:end]
-                        counts[event] = counts.get(event, 0) + 1
-    except Exception:
-        pass
+        with open(ledger, encoding="utf-8", errors="replace") as f:
+            for line_number, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    _record_runtime_diagnostic("ledger_record_malformed", type(exc).__name__)
+                    write_diagnostic(
+                        package_root,
+                        "statusline",
+                        "ledger_record_malformed",
+                        "warning",
+                        type(exc).__name__,
+                        {"line_number": line_number},
+                    )
+                    continue
+                event = record.get("event") if isinstance(record, dict) else None
+                if not isinstance(event, str) or not event:
+                    _record_runtime_diagnostic("ledger_record_malformed", "event_missing")
+                    write_diagnostic(
+                        package_root,
+                        "statusline",
+                        "ledger_record_malformed",
+                        "warning",
+                        "missing top-level string event",
+                        {"line_number": line_number},
+                    )
+                    continue
+                counts[event] = counts.get(event, 0) + 1
+    except OSError as exc:
+        _record_runtime_diagnostic("ledger_unreadable", type(exc).__name__)
+        write_diagnostic(
+            package_root,
+            "statusline",
+            "ledger_unreadable",
+            "warning",
+            type(exc).__name__,
+        )
     return counts
 
 
 def _count_rereads(package_root: str) -> tuple[int, int]:
-    """Returns (total_reads, reread_count) from reads.jsonl."""
+    """Return valid read rows and rereads from bounded-schema JSONL records."""
     reads_path = os.path.join(package_root, "custom", "reads.jsonl")
     total = reread = 0
     try:
-        with open(reads_path) as f:
-            for line in f:
+        with open(reads_path, encoding="utf-8", errors="replace") as f:
+            for line_number, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    detail = type(exc).__name__
+                    _record_runtime_diagnostic("read_record_malformed", detail)
+                    write_diagnostic(
+                        package_root,
+                        "statusline",
+                        "read_record_malformed",
+                        "warning",
+                        detail,
+                        {"line_number": line_number},
+                    )
+                    continue
+                value = record.get("is_reread") if isinstance(record, dict) else None
+                if not isinstance(value, bool):
+                    _record_runtime_diagnostic("read_record_malformed", "is_reread_missing")
+                    write_diagnostic(
+                        package_root,
+                        "statusline",
+                        "read_record_malformed",
+                        "warning",
+                        "missing boolean is_reread",
+                        {"line_number": line_number},
+                    )
+                    continue
                 total += 1
-                if '"is_reread": true' in line:
+                if value:
                     reread += 1
-    except Exception:
-        pass
+    except FileNotFoundError:
+        return 0, 0
+    except OSError as exc:
+        detail = type(exc).__name__
+        _record_runtime_diagnostic("read_ledger_unreadable", detail)
+        write_diagnostic(
+            package_root,
+            "statusline",
+            "read_ledger_unreadable",
+            "warning",
+            detail,
+        )
     return total, reread
 
 
@@ -2572,6 +3245,7 @@ def _count_recent_faults(max_age_s: float = 3600) -> int:
             try:
                 rec = json.loads(line)
             except (json.JSONDecodeError, ValueError):
+                _record_runtime_diagnostic("fault_ledger_record_malformed", "json_invalid")
                 continue
             if rec.get("level") != "fault":
                 continue
@@ -2583,25 +3257,31 @@ def _count_recent_faults(max_age_s: float = 3600) -> int:
                 if ts_val >= cutoff:
                     count += 1
             except (ValueError, OSError):
+                _record_runtime_diagnostic("fault_ledger_record_malformed", "timestamp_invalid")
                 continue
         return count
-    except Exception:
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        _record_runtime_diagnostic("fault_ledger_unreadable", type(exc).__name__)
+        return 0
+    except Exception as exc:
+        _record_runtime_diagnostic("fault_ledger_unreadable", type(exc).__name__)
         return 0
 
 
 def _count_parse_errors(package_root: str) -> int:
-    """Count entries in the parse diagnostic sidecar. Returns 0 if file absent or unreadable."""
-    try:
-        diag_path = os.path.join(package_root, "native", "statusline", "diagnostics.jsonl")
-        count = 0
-        with open(diag_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    count += 1
-        return count
-    except Exception:
-        return 0
+    """Count only transcript parse failures in the bounded diagnostic tail."""
+    summary = read_diagnostic_summary(package_root)
+    if summary["unknown_schema"]:
+        _record_runtime_diagnostic(
+            "diagnostic_schema_unknown", str(summary["unknown_schema"])
+        )
+    if summary["malformed"]:
+        _record_runtime_diagnostic("diagnostic_record_malformed", str(summary["malformed"]))
+    if summary["unreadable"]:
+        _record_runtime_diagnostic("diagnostic_sidecar_unreadable", "read_failed")
+    return int(summary["counts"].get("transcript_json_invalid", 0))
 
 
 def _compute_session_insights(package_root: str) -> dict:
@@ -2759,6 +3439,10 @@ def _scan_cost_and_sessions() -> tuple[float, float, int]:
 def _inject_obs_counters(state: dict, payload: dict) -> None:
     """Inject obs event counters into state for module renderers. Never raises."""
     if not _OBS_AVAILABLE:
+        # Distinct from _has_session_id, which means "obs is expected here".
+        # This flag means the guarded helpers are unavailable or incompatible,
+        # so no health will ever be reported and the degraded state is invisible.
+        state["_obs_unavailable"] = True
         return
     try:
         session_id = payload.get("session_id")
@@ -2897,7 +3581,7 @@ def _inject_obs_counters(state: dict, payload: dict) -> None:
                         fsize = f.tell()
                         f.seek(max(0, fsize - 4096))
                         tail = f.read().decode("utf-8", errors="replace")
-                    snap_lines = [l for l in tail.strip().splitlines() if l.strip()]
+                    snap_lines = [line for line in tail.strip().splitlines() if line.strip()]
                     if len(snap_lines) >= 4:
                         first = json.loads(snap_lines[0])
                         mid = json.loads(snap_lines[len(snap_lines) // 2])
@@ -2927,8 +3611,8 @@ def _inject_obs_counters(state: dict, payload: dict) -> None:
         parse_errors = session_cache.get("parse_error_count", 0)
         if parse_errors > 0:
             state["obs_parse_errors"] = parse_errors
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_runtime_diagnostic("obs_counter_failed", type(exc).__name__)
 
 
 def _try_obs_snapshot(payload: dict, state: dict) -> None:
@@ -3004,12 +3688,37 @@ def _try_obs_snapshot(payload: dict, state: dict) -> None:
 
 def main() -> None:
     """Status-line entrypoint. Read, normalize, collect, render, emit."""
+    _t0 = time.monotonic()
     theme = load_config()
     payload = read_stdin_bounded()
     if payload is None:
         return
     state = normalize(payload)
+    dump_dir = os.environ.get("QLINE_DUMP_PAYLOAD")
+    if dump_dir:
+        try:
+            os.makedirs(dump_dir, exist_ok=True)
+            dump_path = os.path.join(
+                dump_dir,
+                f"payload-{int(time.time() * 1000)}.json",
+            )
+            with open(dump_path, "w") as f:
+                json.dump(payload, f, indent=2, default=str)
+        except Exception as _exc:
+            state["_payload_dump_error"] = type(_exc).__name__
+            try:
+                sid = payload.get("session_id")
+                pkg = resolve_package_root_env(sid) if _OBS_AVAILABLE and isinstance(sid, str) and sid else None
+                _write_statusline_diag(pkg, "payload_dump_write", type(_exc).__name__)
+            except Exception as _diag_exc:
+                state["_payload_dump_diag_error"] = type(_diag_exc).__name__
     collect_system_data(state, theme)
+    try:
+        _lat_cache = load_cache()
+        state["_render_latency_p95"] = _lat_cache.get("_render_latency_p95")
+    except Exception as _exc:
+        state["_render_latency_p95"] = None
+        state["_render_latency_read_error"] = type(_exc).__name__
     _inject_obs_counters(state, payload)
     _cache_ctx = {
         "load_cache": load_cache,
@@ -3021,6 +3730,17 @@ def main() -> None:
     inject_context_overhead(state, payload, theme, _cache_ctx)
     line = render(state, theme)
     _try_obs_snapshot(payload, state)
+    try:
+        latency_ms = int((time.monotonic() - _t0) * 1000)
+        _record_render_latency(latency_ms)
+    except Exception as _exc:
+        state["_render_latency_write_error"] = type(_exc).__name__
+        try:
+            sid = payload.get("session_id")
+            pkg = resolve_package_root_env(sid) if _OBS_AVAILABLE and isinstance(sid, str) and sid else None
+            _write_statusline_diag(pkg, "render_latency_write", type(_exc).__name__)
+        except Exception as _diag_exc:
+            state["_render_latency_diag_error"] = type(_diag_exc).__name__
     if line:
         # Trailing reset prevents bg color bleeding into CC's UI
         if not NO_COLOR:

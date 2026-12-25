@@ -10,8 +10,12 @@ Import pattern (avoids circular imports):
 """
 from __future__ import annotations
 
+__version__ = "3.0.0"
+
 import json
+import fcntl
 import os
+import stat
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -20,10 +24,139 @@ from typing import Any
 #
 # When transcript JSONL lines fail JSON parsing, write a diagnostic record
 # to {package_root}/native/statusline/diagnostics.jsonl for post-mortem.
-# Max 10 writes per invocation to prevent unbounded growth.
+# The shared file has two independent bounds: ten records per process and one
+# MiB on disk. Writers stop at either bound instead of rotating evidence while
+# another statusline process may be appending to it.
 
-_DIAG_MAX_PER_INVOCATION = 10
+DIAGNOSTIC_SCHEMA_VERSION = "1.0.0"
+DIAGNOSTIC_MAX_PER_INVOCATION = 10
+DIAGNOSTIC_MAX_FILE_BYTES = 1_048_576
+DIAGNOSTIC_MAX_RECORD_BYTES = 4096
+DIAGNOSTIC_READ_BYTES = 65_536
+_DIAG_MAX_PER_INVOCATION = DIAGNOSTIC_MAX_PER_INVOCATION  # compatibility alias
 _diag_write_count = 0  # module-level counter, reset per process lifetime
+
+
+def _diagnostic_path(diag_root: str) -> str:
+    return os.path.join(diag_root, "native", "statusline", "diagnostics.jsonl")
+
+
+def write_diagnostic(
+    diag_root: str,
+    producer: str,
+    code: str,
+    severity: str,
+    detail: str,
+    payload: dict[str, Any] | None = None,
+) -> bool:
+    """Append one bounded, versioned diagnostic record; never raise."""
+    global _diag_write_count
+    if _diag_write_count >= DIAGNOSTIC_MAX_PER_INVOCATION:
+        return False
+    if severity not in {"info", "warning", "error"}:
+        return False
+    if not producer or not code or not all(c.islower() or c.isdigit() or c == "_" for c in code):
+        return False
+    record = {
+        "schema_version": DIAGNOSTIC_SCHEMA_VERSION,
+        "ts": datetime.now(tz=timezone.utc).isoformat(),
+        "producer": str(producer)[:64],
+        "code": code[:64],
+        "severity": severity,
+        "detail": str(detail)[:512],
+        "payload": payload if isinstance(payload, dict) else {},
+    }
+    try:
+        line = (json.dumps(record, sort_keys=True, default=str) + "\n").encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    if len(line) > DIAGNOSTIC_MAX_RECORD_BYTES:
+        return False
+    try:
+        diag_path = _diagnostic_path(diag_root)
+        os.makedirs(os.path.dirname(diag_path), mode=0o700, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(diag_path, flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return False
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+            if info.st_size + len(line) > DIAGNOSTIC_MAX_FILE_BYTES:
+                return False
+            if os.write(fd, line) != len(line):
+                return False
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+        _diag_write_count += 1
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def read_diagnostic_summary(diag_root: str) -> dict[str, Any]:
+    """Classify a bounded tail of canonical and legacy diagnostic records."""
+    summary: dict[str, Any] = {
+        "counts": {},
+        "malformed": 0,
+        "unknown_schema": 0,
+        "legacy": 0,
+        "unreadable": False,
+    }
+    path = _diagnostic_path(diag_root)
+    try:
+        size = os.path.getsize(path)
+        start = max(0, size - DIAGNOSTIC_READ_BYTES)
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            blob = handle.read(DIAGNOSTIC_READ_BYTES)
+    except FileNotFoundError:
+        return summary
+    except OSError:
+        summary["unreadable"] = True
+        return summary
+    lines = blob.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    counts: dict[str, int] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            summary["malformed"] += 1
+            continue
+        if not isinstance(record, dict):
+            summary["malformed"] += 1
+            continue
+        version = record.get("schema_version")
+        if version is None:
+            if isinstance(record.get("source"), str) and isinstance(record.get("error"), str):
+                code = "transcript_json_invalid"
+            elif isinstance(record.get("event"), str) and isinstance(record.get("detail"), str):
+                code = record["event"]
+            else:
+                summary["malformed"] += 1
+                continue
+            summary["legacy"] += 1
+        else:
+            if not isinstance(version, str) or version.split(".", 1)[0] != "1":
+                summary["unknown_schema"] += 1
+                continue
+            code = record.get("code")
+            if not isinstance(code, str) or not code:
+                summary["malformed"] += 1
+                continue
+        counts[code] = counts.get(code, 0) + 1
+    summary["counts"] = dict(sorted(counts.items()))
+    return summary
 
 
 def _write_parse_diag(diag_root: str, source: str, error: str, line_preview: str) -> None:
@@ -32,28 +165,14 @@ def _write_parse_diag(diag_root: str, source: str, error: str, line_preview: str
     Fail-open: any OS/IO error is silently swallowed.
     Hard cap: at most _DIAG_MAX_PER_INVOCATION writes per process.
     """
-    global _diag_write_count
-    if _diag_write_count >= _DIAG_MAX_PER_INVOCATION:
-        return
-    try:
-        diag_dir = os.path.join(diag_root, "native", "statusline")
-        os.makedirs(diag_dir, exist_ok=True)
-        diag_path = os.path.join(diag_dir, "diagnostics.jsonl")
-        ts = datetime.now(tz=timezone.utc).isoformat()
-        record = json.dumps({
-            "ts": ts,
-            "source": source,
-            "error": error,
-            "line_preview": line_preview[:100],
-        })
-        fd = os.open(diag_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, (record + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        _diag_write_count += 1
-    except Exception:
-        pass  # Strictly fail-open
+    write_diagnostic(
+        diag_root,
+        "context_overhead",
+        "transcript_json_invalid",
+        "warning",
+        error,
+        {"source": source, "line_preview": line_preview[:100]},
+    )
 
 # ── Overhead Monitor: Static Estimation (Phase 1) ───────────────────
 #
@@ -448,17 +567,27 @@ def _read_transcript_tail(path: str, window_size: int = 5, diag_root: str | None
     }
 
 
-def _read_transcript_anchor(path: str, diag_root: str | None = None) -> int | None:
-    """Read the first-turn cache_creation from the start of a transcript.
+def _read_transcript_first_turn_field(
+    path: str,
+    field: str,
+    diag_tag: str,
+    diag_root: str | None = None,
+) -> int | None:
+    """Read first non-zero int from `field` in any transcript turn's usage.
 
     Reads first 128KB — transcripts start with metadata entries
     (permission-mode, file-history-snapshot, user messages, attachments)
     before the first assistant message with usage data appears.
     Attachments alone can be 35KB+, pushing first API response past 64KB.
-    Returns cache_creation_input_tokens or None.
+
+    Used by both anchor variants:
+      - cache_creation_input_tokens (cold-start anchor)
+      - cache_read_input_tokens (warm-restart anchor)
 
     Args:
         path: Path to transcript JSONL file.
+        field: Usage field to read (e.g. "cache_creation_input_tokens").
+        diag_tag: Tag for parse diagnostic sidecar entries.
         diag_root: Optional package root for parse diagnostic sidecar (OPP-14).
     """
     try:
@@ -475,52 +604,29 @@ def _read_transcript_anchor(path: str, diag_root: str | None = None) -> int | No
             entry = json.loads(line)
         except (json.JSONDecodeError, ValueError) as exc:
             if diag_root:
-                _write_parse_diag(diag_root, "transcript_anchor", f"JSONDecodeError: {exc}", line)
+                _write_parse_diag(diag_root, diag_tag, f"JSONDecodeError: {exc}", line)
             continue
         usage, _rid = _extract_usage(entry)
         if usage is None:
             continue
-        cc = usage.get("cache_creation_input_tokens")
-        if cc is not None and int(cc) > 0:
-            return int(cc)
+        v = usage.get(field)
+        if v is not None and int(v) > 0:
+            return int(v)
     return None
+
+
+def _read_transcript_anchor(path: str, diag_root: str | None = None) -> int | None:
+    """Read first-turn cache_creation from transcript (cold-start anchor)."""
+    return _read_transcript_first_turn_field(
+        path, "cache_creation_input_tokens", "transcript_anchor", diag_root
+    )
 
 
 def _read_transcript_anchor_with_read(path: str, diag_root: str | None = None) -> int | None:
-    """Read the first-turn system overhead from cache_read on warm restarts.
-
-    When a session starts with a warm cache (cache_creation < 5000),
-    the real system overhead is in cache_read_input_tokens — that's what
-    the API read from the existing cache. Reads first 128KB to find it
-    (transcript starts with metadata entries + attachments before first API response).
-
-    Args:
-        path: Path to transcript JSONL file.
-        diag_root: Optional package root for parse diagnostic sidecar (OPP-14).
-    """
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            chunk = f.read(131072)
-    except OSError:
-        return None
-
-    for line in chunk.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except (json.JSONDecodeError, ValueError) as exc:
-            if diag_root:
-                _write_parse_diag(diag_root, "transcript_anchor_with_read", f"JSONDecodeError: {exc}", line)
-            continue
-        usage, _rid = _extract_usage(entry)
-        if usage is None:
-            continue
-        cr = usage.get("cache_read_input_tokens")
-        if cr is not None and int(cr) > 0:
-            return int(cr)
-    return None
+    """Read first-turn cache_read for warm-restart anchors."""
+    return _read_transcript_first_turn_field(
+        path, "cache_read_input_tokens", "transcript_anchor_with_read", diag_root
+    )
 
 
 def _read_manifest_anchor(package_root: str | None) -> int | None:
