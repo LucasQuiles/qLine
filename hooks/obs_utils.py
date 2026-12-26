@@ -36,7 +36,7 @@ from hook_utils import now_iso  # canonical timestamp; keeps dependency directio
 
 # Version checked by statusline.py to detect stale copies.
 # Bump this when adding/changing public API.
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 MANIFEST_SCHEMA_VERSION = "1.1.0"
 LEGACY_MANIFEST_SCHEMA_VERSION = "1.0.0"
 _SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -730,3 +730,61 @@ def update_health(
         _health_cache[cache_key] = (state, warning)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Memory notes named by a shell command
+# ---------------------------------------------------------------------------
+
+_MAX_NOTE_NAMES = 50
+_NOTE_NAME_TOKEN = re.compile(r"[A-Za-z0-9_.\-]+")
+_PROJECT_FOLDER = re.compile(r".*/projects/[^/]+(?=/)")
+
+
+def project_folder(transcript_path: str) -> str | None:
+    """Folder of the project that a transcript belongs to (`<projects>/<project>`); None when it lies in no project.
+
+    A session transcript lies in that folder; the transcript of a helper lies some levels below it.
+    """
+    match = _PROJECT_FOLDER.match(transcript_path)
+    return match.group(0) if match else None
+
+
+def _memory_note_names(input_data: dict) -> frozenset[str]:
+    """File names of the memory notes of the session's project; empty when the folder is not found."""
+    transcript = input_data.get("transcript_path")
+    folder = project_folder(transcript) if isinstance(transcript, str) else None
+    if folder is None:
+        return frozenset()
+    try:
+        return frozenset(n for n in os.listdir(os.path.join(folder, "memory")) if n.endswith(".md"))
+    except OSError:
+        return frozenset()
+
+
+def _notes_named(text: str, names: frozenset[str]) -> list[str]:
+    """The names that text holds: first mention first, each once, at most _MAX_NOTE_NAMES."""
+    tokens = (m.group().rstrip(".") for m in _NOTE_NAME_TOKEN.finditer(text))
+    return list(dict.fromkeys(t for t in tokens if t in names))[:_MAX_NOTE_NAMES]
+
+
+def memory_notes(input_data: dict, command: Any, output: Any) -> dict[str, Any]:
+    """Record fields for the memory notes that a shell command names and that its output lists.
+
+    File names only, each matched against the memory folder of the session's project, so no text
+    of a note and no other file name reaches the record. `memory_notes_known` is the number of
+    names matched against: 0 says the folder was not found (the lists then say nothing), None
+    says neither text holds ".md", so the folder was not read.
+
+    Limits: a command that reads notes through a pattern and prints only their text names none,
+    and a note name with a space or a non-ASCII letter is not seen.
+    """
+    texts = [t if isinstance(t, str) and ".md" in t else "" for t in (command, output)]
+    if not any(texts):
+        return {"memory_notes_cmd": [], "memory_notes_out": [], "memory_notes_known": None}
+    names = _memory_note_names(input_data)
+    return {
+        "memory_notes_cmd": _notes_named(texts[0], names),
+        "memory_notes_out": _notes_named(texts[1], names),
+        "memory_notes_known": len(names),
+    }
